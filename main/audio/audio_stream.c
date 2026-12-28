@@ -22,7 +22,7 @@
 
 // Frames silenced after a break in the buffered stream's RTP sequence, while
 // the AAC decoder's overlap buffers still hold the audio from before it.
-#define AAC_PRIME_FRAMES 2U
+#define AAC_PRIME_FRAMES 6U
 
 static const char *TAG = "audio_stream";
 
@@ -52,6 +52,25 @@ static bool apply_aac_transient_mute(audio_receiver_state_t *state, bool wanted,
 
   memset(buffer, 0, samples * channels * sizeof(int16_t));
   return true;
+}
+
+// Where a decoded realtime packet's PCM belongs on the RTP timeline.  An AAC
+// decoder's output for packet k is the overlap-add that completes the frame
+// *before* it (the MDCT's one-frame delay; esp_aac_dec adds nothing beyond
+// that, checked against ffmpeg).  Apple's realtime receiver plays AAC one
+// packet earlier than its RTP timestamp: it takes one packet's worth of
+// frames off the playout offset for its AAC codecs.  ALAC has no such delay.
+//
+// Realtime only.  The same shift was tried on the buffered path (type 103)
+// and measured against a Sonos Roam: it put buffered AAC 23 ms *ahead* of
+// realtime ALAC, while without it the two land within 0.1 ms of each other.
+// So buffered AAC keeps its own timestamp.
+static uint32_t realtime_pcm_rtp(const audio_receiver_state_t *state,
+                                 uint32_t rtp, size_t decoded_samples) {
+  if (audio_decoder_is_aac(state->decoder)) {
+    return rtp - (uint32_t)decoded_samples;
+  }
+  return rtp;
 }
 
 bool audio_stream_accept_timestamp(audio_receiver_state_t *state,
@@ -204,8 +223,9 @@ bool audio_stream_process_accepted_frame(audio_receiver_state_t *state,
   }
 
   state->stats.packets_decoded++;
-  return audio_stream_push_timeline_pcm(state, timestamp, decode_buffer,
-                                        (size_t)decoded_samples, channels);
+  return audio_stream_push_timeline_pcm(
+      state, realtime_pcm_rtp(state, timestamp, (size_t)decoded_samples),
+      decode_buffer, (size_t)decoded_samples, channels);
 }
 
 bool audio_stream_process_frame(audio_receiver_state_t *state,
@@ -254,6 +274,8 @@ bool audio_stream_decode_encoded_packet(audio_receiver_state_t *state,
   if (decoded_samples <= 0) {
     (void)__atomic_add_fetch(&state->engine_v2.diag_decode_fail, 1U,
                              __ATOMIC_RELAXED);
+    // Decoder was just reset — prime the overlap buffers on the next frames.
+    state->aac_prime_left = AAC_PRIME_FRAMES;
     xSemaphoreGive(state->decoder_mutex);
     return false;
   }
@@ -271,6 +293,9 @@ bool audio_stream_decode_encoded_packet(audio_receiver_state_t *state,
   // not a break: the phone carries on from where it stopped, and muting there
   // cut a hole where its new frames joined the buffered ones.
   const uint32_t frame_samples = state->engine_v2.timeline.frame_samples;
+  const bool contiguous =
+      state->aac_diag_rtp_valid && state->aac_diag_epoch == packet->epoch &&
+      packet->rtp_timestamp - state->aac_diag_last_rtp == frame_samples;
   if (state->aac_diag_rtp_valid) {
     const int32_t delta =
         (int32_t)(packet->rtp_timestamp - state->aac_diag_last_rtp);
@@ -305,6 +330,13 @@ bool audio_stream_decode_encoded_packet(audio_receiver_state_t *state,
   uint32_t flush_until_ts = 0;
   if (audio_timing_take_deferred_flush(&state->timing, packet->rtp_timestamp,
                                        &flush_until_ts)) {
+    // The boundary rarely falls on a frame.  When this packet carries straight
+    // on from the last one, the block that straddles the boundary is already
+    // the new content (AutoMix sends it well before the boundary), so cut
+    // behind it instead of punching a hole.
+    if (contiguous) {
+      flush_until_ts = packet->rtp_timestamp;
+    }
     (void)audio_engine_v2_deferred_flush(&state->engine_v2, packet->epoch,
                                          flush_until_ts);
     state->blocks_read_in_sequence = 0;

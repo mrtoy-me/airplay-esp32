@@ -25,6 +25,13 @@
 > filters. The software EQ uses the same peak gain search. Everything else is the original project's work, and the
 > features and settings are the same.
 >
+> This branch, `micro-dsp-staging`, is the original project's
+> [`staging`](https://github.com/rbouteiller/airplay-esp32/tree/staging) branch with micro-dsp added. `staging` holds
+> work that is not in the project's `main` yet.
+>
+> [What is different in this branch](docs/MICRO_DSP_STAGING.md) lists the changes on one page. To build it, use
+> `-b micro-dsp-staging` in place of `-b micro-dsp` when cloning.
+>
 > To use this fork, build it from source as shown in [Quick start](#quick-start). The build downloads micro-dsp by
 > itself. The "Install from your browser" links in this README install the original project's firmware, which does not
 > include micro-dsp.

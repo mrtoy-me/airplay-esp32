@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare the upstream TAS57xx biquad packing with the micro-dsp one.
 
-Builds upstream's tas57xx_cram.c (commit 35be6fc, from git) with its symbols
+Builds upstream's tas57xx_cram.c (commit 8bf3084, from git) with its symbols
 prefixed old_, and the current one with micro-dsp, and prints how far the
 packed words differ. Run with: python3 tests/micro_dsp/compare/run57.py
 """
@@ -18,7 +18,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent))
 import micro_dsp_lib  # noqa: E402
 
-UPSTREAM = "35be6fc"
+UPSTREAM = "8bf3084"
 SOURCE = "components/dac_tas57xx/tas57xx_cram.c"
 
 with tempfile.TemporaryDirectory(prefix="micro-dsp-compare57-") as temporary:

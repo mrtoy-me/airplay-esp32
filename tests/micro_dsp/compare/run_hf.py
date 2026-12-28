@@ -2,7 +2,7 @@
 """Compare whole HF1 and HF3 flows, upstream against the fork.
 
 Builds tests/micro_dsp/compare/hf_flows.c twice: against upstream's
-tas57xx_cram.c, tas57xx_hf1.c and tas57xx_hf3.c (commit 35be6fc, from git) and
+tas57xx_cram.c, tas57xx_hf1.c and tas57xx_hf3.c (commit 8bf3084, from git) and
 against the fork's with micro-dsp. Both write the same random tunings into the
 shipped flow images. Every biquad the flow code asks for is compared by its
 response; every other word must be identical. Each image is then read back
@@ -24,7 +24,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent))
 import micro_dsp_lib  # noqa: E402
 
-UPSTREAM = "35be6fc"
+UPSTREAM = "8bf3084"
 DAC = "components/dac_tas57xx"
 FILES = ("tas57xx_cram.c", "tas57xx_cram.h", "tas57xx_hf1.c", "tas57xx_hf1.h",
          "tas57xx_hf3.c", "tas57xx_hf3.h")

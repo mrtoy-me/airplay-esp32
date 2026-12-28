@@ -74,6 +74,14 @@ int64_t ptp_clock_get_offset_ns(void);
 void ptp_clock_notify_resume(uint32_t pause_duration_ms);
 
 /**
+ * Enable or disable the Delay_Req exchange.  While enabled, each SYNC from the
+ * master (rate limited) is answered with a Delay_Req on UDP 319, which some
+ * senders (AirFlash on Windows) require before they start streaming.  Enable
+ * it for the duration of an AirPlay session; it is silent otherwise.
+ */
+void ptp_clock_set_delay_req_enabled(bool enabled);
+
+/**
  * Get synchronization statistics.
  */
 typedef struct {
@@ -109,3 +117,24 @@ void ptp_clock_set_master_clock_id(uint64_t clock_id);
  * Read the current expected master clock_id (0 if none / filter cleared).
  */
 uint64_t ptp_clock_get_master_clock_id(void);
+
+/**
+ * The group's peers, from SETPEERS/SETPEERSX (IPv4, network byte order; at
+ * most 8 are kept).  A PTP master's time is its own device clock, so when the
+ * grandmaster moves -- a HomePod joining a playing group takes it from the
+ * phone, which sends no new anchor -- the timeline jumps by the difference
+ * between the two clocks.  The clock measures that jump and keeps reporting
+ * offsets in the anchor's timeline (see ptp_clock_anchor_rebase_ns()), whether
+ * the new timeline arrives under the anchor's clock identity or from one of
+ * these peers once the anchor's master has been silent for 1 s.  Kept until
+ * ptp_clock_clear().
+ */
+void ptp_clock_set_peers(const uint32_t *ipv4, size_t count);
+
+/**
+ * What to subtract from an anchor's network time naming clock_id, to put it in
+ * the timeline the offset is reported in: nonzero only for a master followed
+ * by handover (see ptp_clock_set_peers()).  Call after
+ * ptp_clock_set_master_clock_id() with the same clock_id.
+ */
+int64_t ptp_clock_anchor_rebase_ns(uint64_t clock_id);

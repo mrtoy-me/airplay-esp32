@@ -76,7 +76,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.1.0
+    version: 6.1.1
   micro-dsp/micro-dsp:
     component_hash: 689d109167c695070957ae65125ea49cf8c4e1a3c471096fdeaaf4d0cc2d1958
     dependencies:
@@ -95,6 +95,6 @@ direct_dependencies:
 - espressif/mdns
 - espressif/w5500
 - micro-dsp/micro-dsp
-manifest_hash: d77d38d8bdf1efdc467e767d90a2dfacc5e4fe6fce291a84ff38ef20fbe214e1
-target: esp32c5
+manifest_hash: c029275b143dd2a10e6b6c9843e2421df540d14ed156ebf9605de3b6a31ddafd
+target: esp32
 version: 3.0.0

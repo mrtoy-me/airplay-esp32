@@ -1,4 +1,4 @@
-/* Old (upstream 35be6fc) against new (micro-dsp) TAS57xx biquad packing.
+/* Old (upstream 8bf3084) against new (micro-dsp) TAS57xx biquad packing.
  * The old file is compiled with its symbols prefixed old_ by run.py. */
 #include <math.h>
 #include <stdio.h>

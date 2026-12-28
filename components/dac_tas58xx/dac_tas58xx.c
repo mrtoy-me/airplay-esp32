@@ -302,11 +302,7 @@ static int s_dev_count = 0;
 static i2c_master_bus_handle_t s_bus_handle = NULL;
 
 /* Whether the primary amplifier is bridged (PBTL) mono. Read at init only. */
-#ifdef CONFIG_TAS58XX_FORCE_PBTL
-static bool s_first_pbtl = CONFIG_TAS58XX_FORCE_PBTL;
-#else
 static bool s_first_pbtl = false;
-#endif
 /* The wiring the primary chip was actually brought up in. PBTL is only
  * writable during init, so a change made later must not alter how the running
  * chip is driven until the user has rewired and restarted. */
@@ -319,14 +315,11 @@ static bool s_second_pbtl = true;
  * are driven until the user has rewired and restarted. */
 static bool s_active_second_pbtl = true;
 
-/* Whether PBTL mode is forced by configuration (cannot be changed from UI). */
-#ifndef CONFIG_DAC_TAS58XX
-static bool s_forced_first_pbtl = false;
-#elif !defined(CONFIG_TAS58XX_FORCE_PBTL)
-static bool s_forced_first_pbtl = false;
-#else
-static bool s_forced_first_pbtl = CONFIG_TAS58XX_FORCE_PBTL;
-#endif
+/* Whether the board is bridged (PBTL) in copper, so the primary amplifier
+ * must never run as a stereo pair (board config "dac.pbtl"). */
+static bool forced_first_pbtl(void) {
+  return dac_hw()->force_pbtl;
+}
 
 /* Cached master AirPlay volume so a level change can be re-applied alone. */
 static float s_last_airplay_db = -15.0f;
@@ -334,6 +327,17 @@ static float s_last_airplay_db = -15.0f;
 /* DAC level for AirPlay full volume, the digital gain: 0 dB until one is set
  * (dac_tas58xx_set_full_volume_db). The analog gain matches the supply. */
 static float s_max_volume_db = 0.0f;
+
+/* The volume curve (see tas58xx_volume_curve_t) and its trim. */
+static tas58xx_volume_curve_t s_volume_curve = TAS58XX_VOLUME_CURVE_STANDARD;
+static float s_volume_trim_db;
+/* HOMEPOD: the output level (digital plus analog gain, dB) at AirPlay's full
+ * volume before the ceiling, tuned by ear against a HomePod on a
+ * two-channel TAS5805M speaker at 20 V; the AirPlay volume of the HomePod's
+ * fifth bar; and the dB per AirPlay step below it. */
+#define HOMEPOD_OUTPUT_DB 5.5f
+#define HOMEPOD_KNEE_DB   (-20.625f)
+#define HOMEPOD_LOW_SLOPE 3.2f
 
 /* The amplifier's supply, 0 while unknown. */
 static int s_supply_mv;
@@ -351,9 +355,15 @@ static bool s_analog_auto = true;
 static float s_analog_hand_db;
 static float s_analog_db = NAN;
 static float analog_gain_target(void);
+/* The analog gain the chips were last sent, by init or by a change; NAN
+ * before the first. s_analog_db cannot say: init writes without setting it. */
+static float s_again_sent_db = NAN;
 
+/* AGAIN for the analog gain to play at, noted as what the chips now hold:
+ * every caller writes it. */
 static uint8_t tas58xx_again_reg(void) {
-  return (uint8_t)lroundf(-analog_gain_target() * 2.0f) & 0x1F;
+  s_again_sent_db = analog_gain_target();
+  return (uint8_t)lroundf(-s_again_sent_db * 2.0f) & 0x1F;
 }
 
 static void (*s_eq_listener)(void);
@@ -396,9 +406,14 @@ static tas58xx_dev_t *s_cur = NULL;
  */
 static SemaphoreHandle_t s_reg_mutex = NULL;
 static uint32_t s_power_mode_generation = 0;
+/* The mode last asked for: a volume change glides only while playing. */
+static dac_power_mode_t s_requested_mode = DAC_POWER_OFF;
 /* Amplifiers dropped from PLAY to HIZ for an I2S retune, for
  * tas58xx_on_i2s_started() to bring back. */
 static bool s_parked_for_retune[TAS58XX_MAX_DEVICES];
+/* Takes the later steps of a volume glide; see VOL_GLIDE_STEPS. */
+static TaskHandle_t s_vol_glide_task = NULL;
+static void vol_glide_task(void *arg);
 
 #define REG_LOCK()   xSemaphoreTake(s_reg_mutex, portMAX_DELAY)
 #define REG_UNLOCK() xSemaphoreGive(s_reg_mutex)
@@ -775,7 +790,6 @@ void dac_tas58xx_fault_clear(void) {
   REG_UNLOCK();
 }
 
-#if CONFIG_SPKFAULT_GPIO < 0
 /*
  * Boards without a FAULTZ line to the MCU (e.g. the rev-D dual-DAC brick)
  * would otherwise never notice an over-current or over-temperature shutdown,
@@ -787,6 +801,7 @@ static TaskHandle_t s_fault_task = NULL;
 static volatile bool s_fault_task_stop = false;
 
 static void tas58xx_fault_task(void *arg) {
+  (void)arg;
   static uint8_t last[TAS58XX_MAX_DEVICES][3];
 
   while (1) {
@@ -834,7 +849,6 @@ static void tas58xx_fault_task(void *arg) {
     REG_UNLOCK();
   }
 }
-#endif /* CONFIG_SPKFAULT_GPIO < 0 */
 
 /*
  * A TAS5825M measures its own supply (PVDD_ADC, V = code / 8.428), so a board
@@ -1432,6 +1446,13 @@ static esp_err_t tas58xx_init(void *i2c_bus) {
       return ESP_ERR_NO_MEM;
     }
   }
+  /* Without it a volume change is written in one go, as it always was. */
+  if (s_vol_glide_task == NULL &&
+      xTaskCreate(vol_glide_task, "tas58xx_vol", 3072, NULL, 5,
+                  &s_vol_glide_task) != pdPASS) {
+    ESP_LOGW(TAG, "Failed to start the volume glide task");
+    s_vol_glide_task = NULL;
+  }
   s_bus_handle = (i2c_master_bus_handle_t)i2c_bus;
   if (s_bus_handle == NULL) {
     ESP_LOGE(TAG, "No I2C bus handle provided");
@@ -1458,6 +1479,9 @@ static esp_err_t tas58xx_init(void *i2c_bus) {
    * Any crossover between the two is a matter for the biquad chains, not for
    * the wiring.
    */
+  if (forced_first_pbtl()) {
+    s_first_pbtl = true;
+  }
   s_active_first_pbtl = s_first_pbtl;
   if (s_first_pbtl) {
     s_devs[0].pbtl_mono = true;
@@ -1536,15 +1560,13 @@ static esp_err_t tas58xx_init(void *i2c_bus) {
   }
   REG_UNLOCK();
 
-#if CONFIG_SPKFAULT_GPIO < 0
   s_fault_task_stop = false;
-  if (s_fault_task == NULL &&
+  if (dac_hw()->fault_gpio < 0 && s_fault_task == NULL &&
       xTaskCreate(tas58xx_fault_task, "tas58xx_fault", 3072, NULL, 2,
                   &s_fault_task) != pdPASS) {
     ESP_LOGW(TAG, "Failed to start the fault monitor task");
     s_fault_task = NULL;
   }
-#endif
 
   s_pvdd_dev = NULL;
   for (int i = 0;
@@ -1562,9 +1584,7 @@ static esp_err_t tas58xx_init(void *i2c_bus) {
 static esp_err_t tas58xx_deinit(void) {
   esp_err_t err = ESP_OK;
 
-#if CONFIG_SPKFAULT_GPIO < 0
   s_fault_task_stop = true;
-#endif
   s_pvdd_dev = NULL;
 
   REG_LOCK();
@@ -1719,7 +1739,7 @@ static void set_power_mode_dev(tas58xx_dev_t *dev, dac_power_mode_t mode) {
       ESP_LOGE(TAG,
                "FAILED to reach PLAY — POWER_STATE=0x%02X "
                "(is I2S providing BCLK/WS on GPIO %d/%d?)",
-               ps, CONFIG_I2S_BCK_IO, CONFIG_I2S_WS_IO);
+               ps, dac_hw()->bck_gpio, dac_hw()->ws_gpio);
     }
 
     // Clear any faults from PLAY transition
@@ -1761,6 +1781,7 @@ static void set_power_mode_dev(tas58xx_dev_t *dev, dac_power_mode_t mode) {
 static void tas58xx_set_power_mode(dac_power_mode_t mode) {
   REG_LOCK();
   s_power_mode_generation++;
+  s_requested_mode = mode;
   for (int i = 0; i < s_dev_count; i++) {
     /* An explicit mode supersedes a retune's pending restore. */
     s_parked_for_retune[i] = false;
@@ -1829,7 +1850,20 @@ static float tas58xx_map_volume_db(float volume_airplay_db) {
   float max_db = s_max_volume_db + s_makeup_db;
   float db_level;
 
-  if (volume_airplay_db >= -25.0f) {
+  if (s_volume_curve == TAS58XX_VOLUME_CURVE_HOMEPOD) {
+    if (volume_airplay_db <= -30.0f) {
+      return -103.0f;
+    }
+    // Set at the output, so the analog gain comes off again; the digital
+    // gain is only the ceiling. The make-up restores a cut made upstream,
+    // so it lifts both.
+    db_level = HOMEPOD_OUTPUT_DB + s_volume_trim_db - analog_gain_target() +
+               2.0f * fmaxf(volume_airplay_db, HOMEPOD_KNEE_DB);
+    if (volume_airplay_db < HOMEPOD_KNEE_DB) {
+      db_level += HOMEPOD_LOW_SLOPE * (volume_airplay_db - HOMEPOD_KNEE_DB);
+    }
+    db_level = fminf(db_level, s_max_volume_db) + s_makeup_db;
+  } else if (volume_airplay_db >= -25.0f) {
     // 2:1 linear scaling: 25 dB AirPlay range -> 50 dB DAC range
     db_level = max_db + (volume_airplay_db * 2.0f);
   } else {
@@ -1869,15 +1903,102 @@ static uint8_t tas58xx_db_to_reg(float db_level) {
   return (uint8_t)raw;
 }
 
-// DIG_VOL value this chip should hold at the current master volume.
+/* DIG_VOL as the chips were last sent it by a volume change, where a glide
+ * is taking it, and whether the glide task still has steps to send. REG_LOCK
+ * guards them all. */
+static uint8_t s_vol_reg_sent = DIG_VOL_MUTE;
+static uint8_t s_vol_reg_target = DIG_VOL_MUTE;
+static int s_vol_glide_step = 1;
+static bool s_vol_gliding = false;
+
+// DIG_VOL value this chip should hold at the current master volume: part way
+// there while a glide is under way, so that the glide carries on from what
+// the chip holds and not from a level it no longer has.
 static uint8_t tas58xx_dig_vol_reg(const tas58xx_dev_t *dev) {
   (void)dev;
+  if (s_vol_gliding) {
+    return s_vol_reg_sent;
+  }
   return tas58xx_db_to_reg(tas58xx_map_volume_db(s_last_airplay_db));
 }
 
-// Re-apply the cached master volume to every chip. Per-output level lives in
-// the input mixer, not here. Assumes REG_LOCK is held.
-static void tas58xx_apply_volume_locked(void) {
+/* The chip ramps a new DIG_VOL at 0.5 dB a sample (DIG_VOL_CTRL1), so a 6 dB
+ * change is over in a quarter of a millisecond: a step in the waveform, and
+ * a click when it lands on a peak. While playing, a change is sent as up to
+ * VOL_GLIDE_STEPS smaller ones a tick apart, about a tenth of a second in
+ * all. The caller sends the first and returns: it may be the task that feeds
+ * the audio (the USB speaker's is), so the rest come from a task of their
+ * own, which lets go of REG_LOCK between them. A level that arrives during a
+ * glide only moves the target, so that the steps stay a tick apart. */
+#define VOL_GLIDE_STEPS 12
+
+static void vol_write_all_locked(uint8_t reg) {
+  for (int i = 0; i < s_dev_count; i++) {
+    s_cur = &s_devs[i];
+    tas58xx_write_reg(REG_DIG_VOL, reg);
+  }
+  s_cur = NULL;
+  s_vol_reg_sent = reg;
+}
+
+/* A glide only between two audible levels while playing: into or out of
+ * mute the chip's own ramp is the fade, and an amplifier that is idle, or
+ * parked in HIZ for an I2S retune, has nothing to click. */
+static bool vol_glide_wanted_locked(void) {
+  if (s_vol_glide_task == NULL || s_requested_mode != DAC_POWER_ON ||
+      s_vol_reg_sent == DIG_VOL_MUTE || s_vol_reg_target == DIG_VOL_MUTE) {
+    return false;
+  }
+  for (int i = 0; i < s_dev_count; i++) {
+    if (s_parked_for_retune[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* Move DIG_VOL one step towards its target, or all the way when a glide is
+ * no longer wanted. Returns whether there is further to go, which is also
+ * whether the glide task has more to send. Assumes REG_LOCK is held. */
+static bool vol_glide_step_locked(void) {
+  const int target = s_vol_reg_target;
+  int next = s_vol_reg_sent;
+  if (next == target) {
+    s_vol_gliding = false;
+    return false;
+  }
+  if (!vol_glide_wanted_locked() || abs(target - next) <= s_vol_glide_step) {
+    next = target;
+  } else {
+    next += target > next ? s_vol_glide_step : -s_vol_glide_step;
+  }
+  vol_write_all_locked((uint8_t)next);
+  s_vol_gliding = next != target;
+  return s_vol_gliding;
+}
+
+static void vol_glide_task(void *arg) {
+  (void)arg;
+  while (1) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    /* The caller's step went out at any point in a tick, so one tick from
+     * here could be almost no time at all: the first wait is two. */
+    uint32_t wait = 2;
+    bool more = true;
+    while (more) {
+      vTaskDelay(wait);
+      wait = 1;
+      REG_LOCK();
+      more = vol_glide_step_locked();
+      REG_UNLOCK();
+    }
+  }
+}
+
+// Re-apply the cached master volume to every chip, as a glide if asked for
+// and the amplifier is playing. Per-output level lives in the input mixer,
+// not here. Assumes REG_LOCK is held.
+static void tas58xx_apply_volume_locked(bool glide) {
   /* Log the level the amp is actually set to: AirPlay's dB maps 2:1 onto it,
    * offset by the digital gain, so the two differ. */
   const uint8_t reg =
@@ -1889,11 +2010,20 @@ static void tas58xx_apply_volume_locked(void) {
              (float)(DIG_VOL_0DB - (int)reg) * 0.5f);
   }
 
-  for (int i = 0; i < s_dev_count; i++) {
-    s_cur = &s_devs[i];
-    tas58xx_write_reg(REG_DIG_VOL, reg);
+  s_vol_reg_target = reg;
+  if (!glide || !vol_glide_wanted_locked()) {
+    // Also ends a glide under way: the task finds nothing left to do.
+    vol_write_all_locked(reg);
+    return;
   }
-  s_cur = NULL;
+  const int span = abs((int)reg - (int)s_vol_reg_sent);
+  s_vol_glide_step = (span + VOL_GLIDE_STEPS - 1) / VOL_GLIDE_STEPS;
+  if (s_vol_gliding) {
+    return; // The task's next step heads for the new level.
+  }
+  if (vol_glide_step_locked()) {
+    xTaskNotifyGive(s_vol_glide_task);
+  }
 }
 
 /* At 0 dB analog gain, full scale drives the output to 29.5 V peak (the
@@ -1920,9 +2050,72 @@ static bool full_volume_store_locked(float db) {
   s_max_volume_db = db;
   ESP_LOGI(TAG, "Digital gain at full volume: %.1f dB", db);
   if (s_reg_mutex != NULL) {
-    tas58xx_apply_volume_locked();
+    tas58xx_apply_volume_locked(true);
   }
   return true;
+}
+
+const char *dac_tas58xx_volume_curve_name(tas58xx_volume_curve_t curve) {
+  static const char *const names[TAS58XX_VOLUME_CURVE_COUNT] = {"standard",
+                                                                "homepod"};
+  return (unsigned)curve < TAS58XX_VOLUME_CURVE_COUNT ? names[curve] : NULL;
+}
+
+tas58xx_volume_curve_t dac_tas58xx_volume_curve_from_name(const char *name) {
+  int c = 0;
+  while (
+      c < TAS58XX_VOLUME_CURVE_COUNT &&
+      (name == NULL || strcmp(name, dac_tas58xx_volume_curve_name(c)) != 0)) {
+    c++;
+  }
+  return (tas58xx_volume_curve_t)c;
+}
+
+void dac_tas58xx_set_volume_curve(tas58xx_volume_curve_t curve) {
+  if ((unsigned)curve >= TAS58XX_VOLUME_CURVE_COUNT) {
+    return;
+  }
+  if (s_reg_mutex != NULL) {
+    REG_LOCK();
+  }
+  if (curve != s_volume_curve) {
+    s_volume_curve = curve;
+    ESP_LOGI(TAG, "Volume curve: %s", dac_tas58xx_volume_curve_name(curve));
+    if (s_reg_mutex != NULL) {
+      tas58xx_apply_volume_locked(true);
+    }
+  }
+  if (s_reg_mutex != NULL) {
+    REG_UNLOCK();
+  }
+}
+
+tas58xx_volume_curve_t dac_tas58xx_get_volume_curve(void) {
+  return s_volume_curve;
+}
+
+void dac_tas58xx_set_volume_trim_db(float db) {
+  db = roundf(fminf(fmaxf(db, -TAS58XX_VOLUME_TRIM_MAX_DB),
+                    TAS58XX_VOLUME_TRIM_MAX_DB) *
+              2.0f) /
+       2.0f;
+  if (s_reg_mutex != NULL) {
+    REG_LOCK();
+  }
+  if (db != s_volume_trim_db) {
+    s_volume_trim_db = db;
+    ESP_LOGI(TAG, "Volume curve trim: %+.1f dB", db);
+    if (s_reg_mutex != NULL) {
+      tas58xx_apply_volume_locked(true);
+    }
+  }
+  if (s_reg_mutex != NULL) {
+    REG_UNLOCK();
+  }
+}
+
+float dac_tas58xx_get_volume_trim_db(void) {
+  return s_volume_trim_db;
 }
 
 void dac_tas58xx_set_full_volume_db(float db) {
@@ -1957,7 +2150,7 @@ static void tas58xx_set_volume(float volume_airplay_db) {
     volume_airplay_db = -30.0f;
   }
   s_last_airplay_db = volume_airplay_db;
-  tas58xx_apply_volume_locked();
+  tas58xx_apply_volume_locked(true);
   REG_UNLOCK();
 }
 
@@ -2024,7 +2217,7 @@ int dac_tas58xx_get_device_count(void) {
 }
 
 bool dac_tas58xx_get_first_pbtl(void) {
-  return s_first_pbtl;
+  return s_first_pbtl || forced_first_pbtl();
 }
 
 bool dac_tas58xx_get_active_first_pbtl(void) {
@@ -2032,7 +2225,7 @@ bool dac_tas58xx_get_active_first_pbtl(void) {
 }
 
 void dac_tas58xx_set_first_pbtl(bool pbtl) {
-  if (s_forced_first_pbtl) {
+  if (forced_first_pbtl()) {
     ESP_LOGW(TAG, "Primary amplifier PBTL mode is forced by configuration - "
                   "ignoring request");
     return;
@@ -2071,7 +2264,7 @@ bool dac_tas58xx_can_route(int dev) {
 }
 
 bool dac_tas58xx_is_first_pbtl_forced(void) {
-  return s_forced_first_pbtl;
+  return forced_first_pbtl();
 }
 
 esp_err_t dac_tas58xx_set_mix(int dev, tas58xx_mix_t mix) {
@@ -2163,6 +2356,10 @@ bool dac_tas58xx_set_soft_routing(int dev, bool on) {
 static void tas58xx_on_i2s_stopping(void);
 static void tas58xx_on_i2s_started(uint32_t sample_rate_hz);
 
+// No output_delay_q4: neither part's datasheet gives a latency (TAS5825M
+// SLASEH7H §7.5, TAS5805M SLASEH5D §6.5), nor do the process-flow notes
+// (SLAA786A; SLOA263A, whose Flow 1 resamples to 96/88.2 kHz ahead of the EQ
+// but states no delay for it). Left unknown; calibrate with the trim.
 const dac_ops_t dac_tas58xx_ops = {
     .init = tas58xx_init,
     .deinit = tas58xx_deinit,
@@ -3601,12 +3798,12 @@ static void tas58xx_apply_again_locked(void) {
 /* The analog gain to play at: the one set by hand, or the one that matches
  * the supply. Below about 5.2 V that runs out at the bottom of the range and
  * loud passages clip. While the supply is unknown it is the board's
- * CONFIG_TAS58XX_ANALOG_GAIN_UNKNOWN_SUPPLY. */
+ * board config's "dac.gain_unknown_supply". */
 static float analog_gain_target(void) {
   float db = s_analog_hand_db;
   if (s_analog_auto) {
     db = s_supply_mv > 0 ? dac_tas58xx_clean_db(s_supply_mv)
-                         : (float)CONFIG_TAS58XX_ANALOG_GAIN_UNKNOWN_SUPPLY;
+                         : (float)dac_hw()->gain_unknown_supply_db;
   }
   return fmaxf(db, TAS58XX_ANALOG_GAIN_MIN_DB);
 }
@@ -3620,8 +3817,23 @@ static void analog_gain_update(void) {
   REG_LOCK();
   const float db = analog_gain_target();
   if (db != s_analog_db) {
+    /* The HomePod curve sets its level at the output, so the volume moves
+     * the other way. Whichever of the two turns the level down goes first:
+     * the analog gain steps at once, and a rise ahead of the volume would
+     * play a burst louder than asked for. No glide, then: the order
+     * only holds if the volume has landed before the next write. */
+    const bool volume_too = s_volume_curve == TAS58XX_VOLUME_CURVE_HOMEPOD;
+    // Against what the chips hold, which init may have set. Before any
+    // write they are at 0 dB, the top, and NAN compares false: a fall.
+    const bool rising = db > s_again_sent_db;
     s_analog_db = db;
+    if (volume_too && rising) {
+      tas58xx_apply_volume_locked(false);
+    }
     tas58xx_apply_again_locked();
+    if (volume_too && !rising) {
+      tas58xx_apply_volume_locked(false);
+    }
     if (!s_analog_auto) {
       ESP_LOGI(TAG, "Analog gain: %.1f dB, set by hand", db);
     } else if (s_supply_mv > 0) {
@@ -3662,7 +3874,7 @@ void dac_tas58xx_set_makeup_db(float db) {
   if (db != s_makeup_db) {
     s_makeup_db = db;
     if (s_reg_mutex != NULL) {
-      tas58xx_apply_volume_locked();
+      tas58xx_apply_volume_locked(true);
     }
   }
   if (s_reg_mutex != NULL) {

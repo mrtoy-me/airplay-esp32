@@ -1,7 +1,7 @@
 # Tests of the micro-dsp fork
 
 The tests in this folder belong to this fork. The other folders under `tests/` are upstream's tests
-(rbouteiller/airplay-esp32), five of which build with micro-dsp through `micro_dsp_lib.py`.
+(rbouteiller/airplay-esp32), six of which build with micro-dsp through `micro_dsp_lib.py`.
 
 Run them from the root of the repository, on Linux or in WSL, with Python 3, a C compiler and a C++20 compiler.
 
@@ -12,7 +12,7 @@ Run them from the root of the repository, on Linux or in WSL, with Python 3, a C
 | `compare/run57.py` | Upstream's TAS57xx filters against the fork's, from the packed coefficients | `python3 tests/micro_dsp/compare/run57.py` |
 | `compare/run_hf.py` | Whole HF1 and HF3 flows with random tunings, written by upstream's code and by the fork's | `python3 tests/micro_dsp/compare/run_hf.py [cases] [seed]` |
 
-The comparisons print how far the two differ, for a person to read. They take upstream's code from commit 35be6fc in
+The comparisons print how far the two differ, for a person to read. They take upstream's code from commit 8bf3084 in
 the git history, so they need a full clone, and they also need `nm` and `objcopy` (GNU binutils).
 
 `run_hf.py` writes `cases` random tunings (200 unless given) and one more into each of the four flows: HF1 and HF3, at

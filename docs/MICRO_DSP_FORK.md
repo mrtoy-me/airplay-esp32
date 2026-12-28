@@ -1,12 +1,16 @@
 # airplay-esp32 on micro-dsp
 
-This fork is rbouteiller/airplay-esp32 (`main` at 35be6fc) with its filter maths done by the micro-dsp library 0.4.0
+This fork is rbouteiller/airplay-esp32 (`staging` at 8bf3084) with its filter maths done by the micro-dsp library 0.4.0
 (MIT licence, https://github.com/micro-dsp/micro-dsp). The TAS58xx driver, the TAS57xx driver and the software EQ use
 micro-dsp to design their biquads, to pack them into the fixed point coefficients the DAC's DSP holds, and to search
 a filter chain for its peak gain. Everything else is upstream's code, unchanged.
 
-This document describes what the fork changes, what is different when using it, and how it was checked. The fork's
-work is on the branch `micro-dsp`; the rest of the documentation in this folder is upstream's and still applies.
+This document describes what the fork changes, what is different when using it, and how it was checked. The rest of the
+documentation in this folder is upstream's and still applies.
+
+The fork has two branches. `micro-dsp` is based on upstream's `main`. This one, `micro-dsp-staging`, is based on
+upstream's `staging`. [MICRO_DSP_STAGING.md](MICRO_DSP_STAGING.md) says where it comes from and lists what is different
+in it.
 
 ## 1. Why micro-dsp
 
@@ -30,9 +34,9 @@ the micro-dsp filter type of each filter.
 | `main/audio/audio_eq.c` | the software EQ's preamp search calls micro-dsp's peak search, over the same 20 Hz to `f_hi` |
 | `data/www/hf.html` | the TAS57xx page's `designBq()` is rewritten with the formulas of micro-dsp's TAS57xx profile, and draws HF1's sensing band with the same centre as the driver, so the page draws what the DAC plays (section 3) |
 | `CMakeLists.txt` of `dac_tas58xx`, `dac_tas57xx` and `main` | `micro-dsp__micro-dsp`, the package's name in the build, is added to the components each one requires |
-| `tests/micro_dsp/` | the fork's own tests, described in its [README](../tests/micro_dsp/README.md): the TAS57xx page against the driver's designs (in CI), and comparisons of upstream 35be6fc with this fork |
+| `tests/micro_dsp/` | the fork's own tests, described in its [README](../tests/micro_dsp/README.md): the TAS57xx page against the driver's designs (in CI), and comparisons of upstream 8bf3084 with this fork |
 | `tests/micro_dsp/micro_dsp_lib.py` | downloads the same micro-dsp package from the registry, checks its SHA-256, and builds it with `c++ -std=c++20` for the host tests that compile the designers |
-| `run.py` of `tests/audio_eq`, `bq_page`, `tas5805m_rate`, `tas58xx_bq` and `tas58xx_peak` | builds the test with micro-dsp, through `micro_dsp_lib.py` |
+| `run.py` of `tests/audio_eq`, `bq_page`, `tas57xx_bq`, `tas5805m_rate`, `tas58xx_bq` and `tas58xx_peak` | builds the test with micro-dsp, through `micro_dsp_lib.py` |
 | `tests/tas58xx_bq/test.c` | the check of half an LSB uses the new scaling |
 | `.github/workflows/ci.yml` | also runs on pushes to `micro-dsp`, runs `tests/micro_dsp/hf_page`, and frees disk space on the runner before the lint check |
 | `.github/workflows/build.yml` | frees disk space on the runner before each firmware build |
@@ -72,23 +76,25 @@ firmware again when it starts, and nothing needs to be entered again.
 
 micro-dsp's TAS57xx profile gives biquads that match logs of the manufacturer's tuning software for the TAS5754M byte
 for byte. The fork uses it for every filter type, converts bandwidths set in octaves to the bandwidth in Hz that the
-manufacturer's tuning software takes, and keeps airplay's limits. Five types now give different filters from
+manufacturer's tuning software takes, and keeps airplay's limits. Six types now give different filters from
 upstream's, because upstream used other formulas for them.
 
 | Change | Size | Likely heard | Closer to the manufacturer's tuning software |
 | --- | --- | --- | --- |
 | EQ by bandwidth: Zolzer's peak filter with a prewarped bandwidth | the same at the centre; about 1 dB on the skirts at +-6 dB; more than 1 dB somewhere in 2487 of 7776 typical settings | possibly, for wide boosts and cuts in a direct comparison | yes: byte for byte |
-| Chebyshev low and high pass: the ripple peaks at 0 dB | 0.5 dB lower across the pass band, up to 1 dB near the top of the band | at the edge; a level difference the volume makes up | yes: byte for byte |
+| Low shelf boost at a Q of 0.707: the frequency moves from +6 dB, to the point 3 dB short of the full gain; upstream moves it from +3 dB | up to 2 dB at +3.1 dB, 0.8 dB at +4.5 dB; from +6 dB, at most 0.03 dB for a shelf up to 1 kHz, and more above that (0.4 dB for a +12 dB shelf at 5 kHz) | possibly, for boosts just above 3 dB | yes: byte for byte, from +3.1 to +12 dB |
+| Low shelf cut, and high shelf boost or cut, at a Q of 0.707: the frequency moves from 6 dB in the same way; upstream does not move it | the same below 6 dB; 1.5 dB at 9 dB, 3 dB at 12 dB | yes, for large gains | byte for byte for a low shelf at -6 dB and a high shelf at +6 dB; larger gains not checked |
 | Band pass: Mitra's formula, centred between its edges | 0.06 dB at Q 20, 0.75 dB at Q 2, 2.5 dB at Q 1, 6 dB at Q 0.707; a band pass of Q 0.5 or less is held at the widest band the formula takes | yes at Q 1 and below, possibly at Q 2, no for narrow bands | yes: byte for byte |
 | Notch: Mitra's formula, the same width | differences near the dip only | no | yes: byte for byte |
 | 2nd order phase shift: Mitra's all pass | magnitude flat; the phase differs slightly | no on its own; it can matter where the shifted output sums with another, as in a crossover | yes: byte for byte |
 
-The equalizer by Q, Butterworth, Bessel, Linkwitz-Riley, variable Q and the 1st order phase shift give the same
-coefficients as upstream, and those match the manufacturer's tuning software.
+The equalizer by Q, Butterworth, Bessel, Chebyshev, Linkwitz-Riley, variable Q and the 1st order phase shift give the
+same filters as upstream, and those match the manufacturer's tuning software.
 
-The low and high shelf are the same in the fork as in upstream: the same settings give the same coefficients and the
-same sound. micro-dsp can also design the bass and treble shelf of the manufacturer's tuning software, but the fork
-does not use them, because they have no Q setting and airplay's shelves do.
+At a Q of 0.707, the low and high shelf copy the bass and treble shelf of the manufacturer's tuning software, which
+have no Q setting. Upstream does this too, but moves the shelf's frequency at different gains, as the table describes.
+At any other Q there is no shelf in that software to copy, so the fork and upstream give the same coefficients and the
+same sound.
 
 A very narrow EQ band has the same limit as in upstream: a band narrower than upstream's Q of 100 is designed at that Q
 instead.
@@ -131,20 +137,20 @@ range, and the `audio_eq` host test passes with it.
 
 The fork was checked with micro-dsp 0.4.0:
 
-- The 13 host tests of `ci.yml` pass: `pcm51xx`, `tas5805m_rate` (driver, user interface and round trips at every
-  rate), `ptp_clock`, `audio_eq`, `audio_delay`, `rtp_resend`, `bplist`, `husb238a`, `audio_scheduler`, `tas58xx_peak`,
-  `tas58xx_bq` (57,177 checks), `bq_page` (the EQ page draws all 6840 designs within 2.2e-8 dB of what the firmware
-  plays) and `hf_page` (the TAS57xx page draws what the driver designs within 7.2e-6 dB, over 37,440 designs).
+- The host tests of `ci.yml` pass. Four of them check the filters: `tas58xx_bq` (57,177 checks), `bq_page` (the EQ page
+  draws all 6840 designs within 2.2e-8 dB of what the firmware plays), `hf_page` (the TAS57xx page draws what the
+  driver designs within 7.2e-6 dB, over 37,440 designs) and `tas57xx_bq` (upstream's 14 captures from the
+  manufacturer's tuning software, which the fork's coefficients match exactly).
 - `tests/micro_dsp/compare` compares upstream with the fork over 123,690 TAS58xx designs and 216,000 TAS57xx sections,
   and over 804 whole HF1 and HF3 tunings written into the shipped flows. Section 3 describes the differences.
-- Four firmware builds pass: `esp32s3`, `squeezeamp` (TAS57xx), `louder-esp32-s3` (TAS58xx and the software EQ) and
-  `louder-esp32`.
+- The `esp32` and `esp32s3` firmware images build. Upstream makes the firmware of every board with one of those chips
+  from them.
 
-The fork was run on a Louder Rover (ESP32, TAS5805M) with micro-dsp 0.4.0. The biquads of a 1 kHz notch, read back from
-the DSP while it played, were the same as those computed on a PC, at 44.1 kHz over AirPlay and at 48 kHz over Sendspin.
-With micro-dsp 0.3.0, whose design code compiles to the same object code as 0.4.0's, the same check passed at 44.1 kHz
-for bass and treble shelves, a crossover and a chain of 14 filters too. The TAS57xx path has been compiled and host
-tested only.
+The fork's version on upstream's `main` was run on a Louder Rover (ESP32, TAS5805M) with micro-dsp 0.4.0. The biquads
+of a 1 kHz notch, read back from the DSP while it played, were the same as those computed on a PC, at 44.1 kHz over
+AirPlay and at 48 kHz over Sendspin. With micro-dsp 0.3.0, whose design code compiles to the same object code as
+0.4.0's, the same check passed at 44.1 kHz for bass and treble shelves, a crossover and a chain of 14 filters too. The
+TAS57xx path has been compiled and host tested only.
 
 ## 5. Keeping the fork up to date
 

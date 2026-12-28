@@ -116,8 +116,9 @@ void tas57xx_bq_unpack(const int32_t c[TAS57XX_BQ_WORDS],
  *
  * Every shape uses micro-dsp's TI TAS57xx profile, the formulas of the
  * manufacturer's tuning software. Bandwidths given in octaves are converted to
- * the Hz that software takes. The shelves keep their Q, which that software's
- * bass and treble shelf do not have, as micro-dsp's RBJ shelf.
+ * the Hz that software takes. That software's bass and treble shelf have no Q:
+ * at its Q of 0.707 a shelf is designed as those are, and at any other Q as
+ * micro-dsp's RBJ shelf.
  */
 static micro_dsp_biquad design(const tas57xx_bq_t *bq, double fs) {
   const micro_dsp_biquad unity = {1.0, 0.0, 0.0, 0.0, 0.0};
@@ -164,10 +165,19 @@ static micro_dsp_biquad design(const tas57xx_bq_t *bq, double fs) {
     break;
   case TAS57XX_BQ_LOW_SHELF:
   case TAS57XX_BQ_HIGH_SHELF:
-    type = bq->type == TAS57XX_BQ_LOW_SHELF ? MICRO_DSP_FILTER_TYPE_LOW_SHELF
-                                            : MICRO_DSP_FILTER_TYPE_HIGH_SHELF;
     s.gain_db = gain_db;
-    s.q = fmin(q, TAS57XX_BQ_SHELF_Q_MAX);
+    if (fabs(q - M_SQRT1_2) < 0.01) {
+      // From +-6 dB the frequency is the point 3 dB short of the full gain,
+      // below that the half gain point.
+      type = bq->type == TAS57XX_BQ_LOW_SHELF
+                 ? MICRO_DSP_FILTER_TYPE_BASS_SHELF
+                 : MICRO_DSP_FILTER_TYPE_TREBLE_SHELF;
+    } else {
+      type = bq->type == TAS57XX_BQ_LOW_SHELF
+                 ? MICRO_DSP_FILTER_TYPE_LOW_SHELF
+                 : MICRO_DSP_FILTER_TYPE_HIGH_SHELF;
+      s.q = fmin(q, TAS57XX_BQ_SHELF_Q_MAX);
+    }
     break;
   case TAS57XX_BQ_LOWPASS:
   case TAS57XX_BQ_HIGHPASS:

@@ -88,7 +88,8 @@ These changes are in `components/dac_tas57xx/tas57xx_cram.c`. The type and subty
 | `BYPASS` | no design call: a flat filter | none |
 | `PEAKING` | `EQUALIZER_BY_Q` | `gain_db`, `q` |
 | `PEAKING_BW` | `EQUALIZER_BY_BANDWIDTH` | `gain_db`, `bandwidth_hz` from the octaves entered |
-| `LOW_SHELF`, `HIGH_SHELF` | `LOW_SHELF`, `HIGH_SHELF` | `gain_db`, `q` |
+| `LOW_SHELF`, `HIGH_SHELF` at a Q of 0.707 | `BASS_SHELF`, `TREBLE_SHELF` | `gain_db` |
+| `LOW_SHELF`, `HIGH_SHELF` at any other Q | `LOW_SHELF`, `HIGH_SHELF` | `gain_db`, `q` |
 | `LOWPASS`, `HIGHPASS` with `SUB_BUTTERWORTH_1` | `BUTTERWORTH_*_PASS_1` | none |
 | `LOWPASS`, `HIGHPASS` with `SUB_BUTTERWORTH_2` | `BUTTERWORTH_*_PASS_2` | none |
 | `LOWPASS`, `HIGHPASS` with `SUB_BESSEL_2` | `BESSEL_*_PASS_2` | none |
