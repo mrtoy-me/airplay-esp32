@@ -905,7 +905,8 @@ static void check_accuracy(double fs) {
   }
 }
 
-/* The packing itself: 5.27 big-endian, rounded, saturating at +/-16. */
+/* The packing itself: 5.27 big-endian with 1.0 = (2^31 - 1) / 16, rounded,
+ * saturating at +/-16. */
 static void check_packing(void) {
   const double in[5] = {1.0, -1.0, 0.5, 16.0, -17.0};
   const uint8_t want[TAS58XX_BQ_COEFF_BYTES] = {
@@ -917,7 +918,7 @@ static void check_packing(void) {
   CHECK(memcmp(got, want, sizeof(want)) == 0, "5.27 packing is wrong");
 
   /* Half an LSB rounds away from zero, in both directions. */
-  const double lsb = 1.0 / (double)(1 << 27);
+  const double lsb = 16.0 / 2147483647.0;
   const double halves[5] = {0.5 * lsb, -0.5 * lsb, 0.49 * lsb, 0, 0};
   tas58xx_bq_pack(halves, got);
   CHECK(got[3] == 0x01 && got[4] == 0xFF && got[7] == 0xFF && got[11] == 0x00,

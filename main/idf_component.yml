@@ -12,6 +12,7 @@ dependencies:
   espressif/libsodium: "^1.0.21"
   espressif/esp_audio_codec: "^2.5.0"
   espressif/led_strip: "^3.0.3"
+  micro-dsp/micro-dsp: "^0.4.0"
   espressif/usb_device_uac:
     version: "^1.2.3"
     rules:

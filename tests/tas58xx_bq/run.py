@@ -9,11 +9,14 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent / "micro_dsp"))
+import micro_dsp_lib  # noqa: E402
 
 with tempfile.TemporaryDirectory(prefix="tas58xx-bq-tests-") as temporary:
     build = Path(temporary)
@@ -24,9 +27,10 @@ with tempfile.TemporaryDirectory(prefix="tas58xx-bq-tests-") as temporary:
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
         "-I", str(build),
         "-I", str(ROOT / "components/dac_tas58xx"),
+        "-I", str(micro_dsp_lib.INCLUDE),
         str(HERE / "test.c"),
         str(ROOT / "components/dac_tas58xx/tas58xx_biquad.c"),
-        "-lm", "-o", str(build / "test"),
+        *micro_dsp_lib.objects(build), "-lm", "-o", str(build / "test"),
     ]
     print("TAS58xx biquad host tests", flush=True)
     subprocess.run(command, check=True)

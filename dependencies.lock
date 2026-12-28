@@ -77,6 +77,16 @@ dependencies:
     source:
       type: idf
     version: 6.1.0
+  micro-dsp/micro-dsp:
+    component_hash: 689d109167c695070957ae65125ea49cf8c4e1a3c471096fdeaaf4d0cc2d1958
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=6.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.4.0
 direct_dependencies:
 - espressif/cjson
 - espressif/esp_audio_codec
@@ -84,6 +94,7 @@ direct_dependencies:
 - espressif/libsodium
 - espressif/mdns
 - espressif/w5500
-manifest_hash: 40a54e8dbe79f3373a2b42d16865822a1c7b6e0f1fbbae4979424df27f7aabdf
+- micro-dsp/micro-dsp
+manifest_hash: d77d38d8bdf1efdc467e767d90a2dfacc5e4fe6fce291a84ff38ef20fbe214e1
 target: esp32c5
 version: 3.0.0

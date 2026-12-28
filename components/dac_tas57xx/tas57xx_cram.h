@@ -61,8 +61,9 @@ typedef enum {
  * of Q. Variable Q is zero so that a section built without naming a subtype
  * keeps using the Q it was given.
  *
- * Butterworth and Linkwitz-Riley are confirmed against PurePath Console
- * captures; Bessel and Chebyshev are the textbook values and are unverified.
+ * Designed by micro-dsp's TI TAS57xx profile, whose biquads match the
+ * manufacturer's tuning software; Chebyshev has 0.5 dB ripple, the ripple
+ * peaks at 0 dB.
  */
 typedef enum {
   TAS57XX_BQ_SUB_VARIABLE_Q_2 = 0,
@@ -94,11 +95,13 @@ typedef enum {
 } tas57xx_bq_layout_t;
 
 /**
- * Design a biquad and pack it for coefficient RAM.
+ * Design a biquad and pack it for coefficient RAM, both with micro-dsp.
  *
  * Returns the attenuation (dB, <= 0) that had to be applied to keep the
  * numerator in range. Any boost needs that much make-up gain downstream, which
- * is how PurePath Console itself realises a boost.
+ * is how PurePath Console itself realises a boost. A section micro-dsp cannot
+ * design or pack (not finite, a1 or a2 out of range, unstable once rounded) is
+ * written as unity, returning 0.
  */
 float tas57xx_bq_pack(const tas57xx_bq_t *bq, uint32_t sample_rate_hz,
                       tas57xx_bq_layout_t layout,

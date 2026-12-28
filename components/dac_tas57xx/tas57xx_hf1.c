@@ -239,7 +239,9 @@ esp_err_t tas57xx_hf1_set_sensing_band(const tas57xx_cram_sink_t *sink,
       upper_hz > (float)sample_rate_hz / 2.0f) {
     return ESP_ERR_INVALID_ARG;
   }
-  const float centre = sqrtf(lower_hz * upper_hz);
+  /* micro-dsp's band pass takes the centre halfway between its edges, so the
+   * -3 dB edges land on lower_hz and upper_hz. */
+  const float centre = 0.5f * (lower_hz + upper_hz);
   tas57xx_bq_t bq = {
       .type = TAS57XX_BQ_BANDPASS,
       .freq_hz = centre,
@@ -639,16 +641,20 @@ esp_err_t tas57xx_hf1_read(const uint8_t *img, size_t size,
   }
 
   /* Unlike HF3's first-order sensing filter, this one is a bandpass, so both
-   * edges come back: the pole pair gives the geometric centre and Q, which the
-   * encoder built from exactly those two numbers. */
+   * edges come back. It is micro-dsp's centred band pass: a2 gives
+   * tan(pi * width / fs), then a1 the centre, halfway between the edges. */
   if (tas57xx_cram_read_image(img, size, HF1_SENSING_BAND_WORD, w,
                               TAS57XX_BQ_WORDS) == ESP_OK) {
-    tas57xx_bq_t band;
-    tas57xx_bq_unpack(w, TAS57XX_BQ_NUM_FIRST, sample_rate_hz, &band);
-    if (band.freq_hz > 0.0f && band.q > 0.0f) {
-      const float inv = 1.0f / (2.0f * band.q);
-      cfg->sense_lower_hz = band.freq_hz * (sqrtf(inv * inv + 1.0f) - inv);
-      cfg->sense_upper_hz = cfg->sense_lower_hz + band.freq_hz / band.q;
+    /* In double: at a low centre acos needs it to land on the same words. */
+    const double a1 = -2.0 * w[3] / (double)Q23_ONE;
+    const double a2 = -w[4] / (double)Q23_ONE;
+    const double t = (1.0 + a2) != 0.0 ? (1.0 - a2) / (1.0 + a2) : 0.0;
+    const double c = -a1 * (1.0 + t) / (2.0 * sqrt(1.0 + t * t));
+    if (t > 0.0 && c > -1.0 && c < 1.0) {
+      const double half_width = 0.5 * atan(t) * sample_rate_hz / M_PI;
+      const double centre = acos(c) * sample_rate_hz / (2.0 * M_PI);
+      cfg->sense_lower_hz = (float)(centre - half_width);
+      cfg->sense_upper_hz = (float)(centre + half_width);
     }
   }
 

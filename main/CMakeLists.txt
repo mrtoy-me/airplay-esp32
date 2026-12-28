@@ -136,6 +136,7 @@ set( DEPS
     audio-resampler
     esp_eth
     spiffs_storage
+    micro-dsp__micro-dsp
 )
 
 # Bluetooth component only needed when A2DP is enabled

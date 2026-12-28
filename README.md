@@ -16,6 +16,24 @@
 
 </div>
 
+> **About this fork**
+>
+> This is a fork of [rbouteiller/airplay-esp32](https://github.com/rbouteiller/airplay-esp32), an AirPlay 2 receiver
+> for the ESP32. It uses the [micro-dsp](https://github.com/micro-dsp/micro-dsp) library to calculate the EQ filters
+> for boards with a TI TAS58xx or TAS57xx amplifier or DAC. micro-dsp designs each filter to match the output of the
+> manufacturer's tuning software, converts it to the format the chip's DSP uses, and finds the peak gain of a set of
+> filters. The software EQ uses the same peak gain search. Everything else is the original project's work, and the
+> features and settings are the same.
+>
+> To use this fork, build it from source as shown in [Quick start](#quick-start). The build downloads micro-dsp by
+> itself. The "Install from your browser" links in this README install the original project's firmware, which does not
+> include micro-dsp.
+>
+> [What the fork changes](docs/MICRO_DSP_FORK.md) lists every difference and how it was checked.
+>
+> [Summary of how airplay-esp32 was converted to use micro-dsp](docs/CONVERT_AIRPLAY_ESP32_TO_MICRO_DSP.md) shows how
+> the drivers call the library, with the micro-dsp filter type of each filter.
+
 ---
 
 ## What is this?
@@ -48,7 +66,7 @@ pin header, roughly $10 total, and no soldering. See the
 Building from source:
 
 ```bash
-git clone --recursive https://github.com/rbouteiller/airplay-esp32
+git clone --recursive -b micro-dsp https://github.com/mrtoy-me/airplay-esp32
 cd airplay-esp32
 pio run -e esp32s3 -t upload
 pio run -e esp32s3 -t uploadfs   # required — writes the web UI to SPIFFS

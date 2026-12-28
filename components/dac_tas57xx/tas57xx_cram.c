@@ -5,6 +5,7 @@
 
 #include "board_utils.h"
 #include "esp_log.h"
+#include "micro_dsp_c.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,16 +35,6 @@ bool tas57xx_cram_addr(int word, uint8_t *page, uint8_t *reg) {
   *reg = (uint8_t)(CRAM_FIRST_REG +
                    (word % TAS57XX_CRAM_WORDS_PER_PAGE) * sizeof(int32_t));
   return true;
-}
-
-static int32_t q23(double v) {
-  double scaled = round(v * Q23_ONE);
-  if (scaled > Q23_ONE) {
-    scaled = Q23_ONE;
-  } else if (scaled < -Q23_ONE - 1.0) {
-    scaled = -Q23_ONE - 1.0;
-  }
-  return (int32_t)scaled;
 }
 
 void tas57xx_bq_unity(tas57xx_bq_layout_t layout,
@@ -119,257 +110,135 @@ void tas57xx_bq_unpack(const int32_t c[TAS57XX_BQ_WORDS],
   bq->q = alpha > 1e-9 ? (float)(sin(w0) / (2.0 * alpha)) : 0.0f;
 }
 
-/** Q implied by a low-pass or high-pass alignment. */
-static double subtype_q(tas57xx_bq_subtype_t subtype, double q) {
-  switch (subtype) {
-  case TAS57XX_BQ_SUB_BUTTERWORTH_2:
-    // The tuning tool stores rounded literals rather than the exact algebraic
-    // values, so 0.707 rather than 1/sqrt(2). Worth 30 LSB.
-    return 0.707;
-  case TAS57XX_BQ_SUB_BESSEL_2:
-    // Also a rounded literal, not sqrt(3)/3; exact against 30 Hz and 1 kHz
-    // captures.
-    return 0.58;
-  case TAS57XX_BQ_SUB_CHEBYSHEV_2:
-    // Chebyshev is the exception: exact algebraic values, not rounded ones.
-    return 0.8637210; // 0.5 dB passband ripple
-  case TAS57XX_BQ_SUB_LINKWITZ_RILEY_2:
-    return 0.5;
-  default:
-    return q;
-  }
-}
-
 /**
- * Pole radius relative to the passband edge. Butterworth, Bessel and
- * Linkwitz-Riley put the pole on the edge; Chebyshev trades that for its
- * ripple, so the entered frequency is the ripple edge and the pole sits outside
- * it for a low-pass, inside for a high-pass.
- */
-static double subtype_freq_scale(tas57xx_bq_subtype_t subtype) {
-  switch (subtype) {
-  case TAS57XX_BQ_SUB_CHEBYSHEV_2:
-    return 1.2313418; // 0.5 dB ripple
-  default:
-    return 1.0;
-  }
-}
-
-/**
- * Bandwidth parameter of a peaking section, in PurePath Console's convention.
+ * Design one section with micro-dsp, as {b0, b1, b2, a1, a2} in the standard
+ * sign convention. Unity where micro-dsp refuses the settings.
  *
- * It measures Q between the points 3 dB back from the peak rather than at the
- * half-gain points RBJ uses, so the same number is a different filter: they
- * differ by a factor of 2.8 at -3.4 dB and coincide exactly at +/-6 dB, where
- * half the gain is 3 dB. A section shallower than 3 dB never gets 3 dB back
- * from its peak at all, and the tool falls back to the half-power points.
- *
- * Returns beta, which is what the denominator is built from. RBJ's alpha is
- * beta * A, and its own convention is the special case c == 1/A.
+ * Every shape uses micro-dsp's TI TAS57xx profile, the formulas of the
+ * manufacturer's tuning software. Bandwidths given in octaves are converted to
+ * the Hz that software takes. The shelves keep their Q, which that software's
+ * bass and treble shelf do not have, as micro-dsp's RBJ shelf.
  */
-static double peaking_beta(double w, double q, double gain_db) {
-  const double g = pow(10.0, gain_db / 20.0);
-  // The two definitions do not meet as the gain approaches 3 dB, and a gain
-  // solved back out of quantised coefficients lands either side of it, so the
-  // boundary carries a tolerance: far wider than that noise, far narrower than
-  // anything anyone would dial in.
-  const double gb = fabs(gain_db) > 3.001
-                        ? pow(10.0, (gain_db - copysign(3.0, gain_db)) / 20.0)
-                        : sqrt((1.0 + g * g) / 2.0);
-  const double num = gb * gb - 1.0;
-  const double den = g * g - gb * gb;
-  // Both vanish at unity gain, where the section passes audio through whatever
-  // c is, so anything finite will do.
-  const double c = num * den > 0.0 ? sqrt(num / den) : 1.0;
-  // Half the bandwidth in rad, which the prewarp sends to infinity as it
-  // approaches the whole band.
-  double half_bw = w / (2.0 * q);
-  if (half_bw > 1.5533) {
-    half_bw = 1.5533;
-  }
-  return c * tan(half_bw);
-}
-
-/**
- * Design one section as normalised transfer function coefficients.
- * b[] and a[] are the usual direct-form numerator and denominator with
- * a[0] == 1, i.e. before the DSP's sign and scaling conventions are applied.
- */
-static void design(const tas57xx_bq_t *bq, double fs, double b[3],
-                   double a[3]) {
-  b[0] = 1.0;
-  b[1] = b[2] = a[1] = a[2] = 0.0;
-  a[0] = 1.0;
-
+static micro_dsp_biquad design(const tas57xx_bq_t *bq, double fs) {
+  const micro_dsp_biquad unity = {1.0, 0.0, 0.0, 0.0, 0.0};
   if (bq->type == TAS57XX_BQ_CUSTOM) {
-    b[0] = bq->coeff[0];
-    b[1] = bq->coeff[1];
-    b[2] = bq->coeff[2];
-    a[1] = bq->coeff[3];
-    a[2] = bq->coeff[4];
-    return;
+    const micro_dsp_biquad c = {bq->coeff[0], bq->coeff[1], bq->coeff[2],
+                                bq->coeff[3], bq->coeff[4]};
+    return c;
   }
 
   double f0 = bq->freq_hz;
-  if (f0 < 1.0) {
+  if (!(f0 >= 1.0)) {
     f0 = 1.0;
   } else if (f0 > fs * 0.49) {
     f0 = fs * 0.49;
   }
-  bool is_pass =
-      bq->type == TAS57XX_BQ_LOWPASS || bq->type == TAS57XX_BQ_HIGHPASS;
-  const double scale = is_pass ? subtype_freq_scale(bq->subtype) : 1.0;
-  if (scale != 1.0) {
-    // The ratio scales the analog prototype, so it lands on the prewarped
-    // frequency rather than the entered one.
-    double k = tan(M_PI * f0 / fs);
-    k = bq->type == TAS57XX_BQ_LOWPASS ? k * scale : k / scale;
-    f0 = atan(k) * fs / M_PI;
-    if (f0 > fs * 0.49) {
-      f0 = fs * 0.49;
-    }
-  }
-  double w = 2.0 * M_PI * f0 / fs;
-  double cw = cos(w), sw = sin(w);
-
-  if (bq->type == TAS57XX_BQ_PHASE_1 ||
-      (is_pass && bq->subtype == TAS57XX_BQ_SUB_BUTTERWORTH_1)) {
-    // Bilinear 1st order. The pole doubles as the crossover parameter that
-    // PurePath Console writes for a 1st-order split.
-    double t = tan(M_PI * f0 / fs);
-    double p = (1.0 - t) / (1.0 + t);
-    if (bq->type == TAS57XX_BQ_LOWPASS) {
-      b[0] = (1.0 - p) / 2.0;
-      b[1] = b[0];
-    } else if (bq->type == TAS57XX_BQ_HIGHPASS) {
-      b[0] = (1.0 + p) / 2.0;
-      b[1] = -b[0];
-    } else {
-      b[0] = -p;
-      b[1] = 1.0;
-    }
-    a[1] = -p;
-    return;
-  }
-
+  // Beyond about Q=100 the pole pair stops being distinguishable from the unit
+  // circle once rounded to 1.23, so the section rings instead of resolving.
   double q = bq->q > 0.01 ? bq->q : 0.01;
-  if (is_pass) {
-    q = subtype_q(bq->subtype, q);
-  } else if (bq->type == TAS57XX_BQ_LOW_SHELF ||
-             bq->type == TAS57XX_BQ_HIGH_SHELF) {
-    if (q > TAS57XX_BQ_SHELF_Q_MAX) {
-      q = TAS57XX_BQ_SHELF_Q_MAX;
-    }
-  } else if (bq->type == TAS57XX_BQ_NOTCH) {
-    q = f0 / q; // the notch is specified by its width in Hz
-  }
-
   double gain_db = bq->gain_db;
   if (gain_db < TAS57XX_BQ_GAIN_MIN_DB) {
     gain_db = TAS57XX_BQ_GAIN_MIN_DB;
   } else if (gain_db > TAS57XX_BQ_GAIN_MAX_DB) {
     gain_db = TAS57XX_BQ_GAIN_MAX_DB;
   }
-  double A = pow(10.0, gain_db / 40.0);
 
-  double alpha;
+  // The widest band these formulas take: half of it just under 90 degrees,
+  // as the driver always kept it. Wider settings are held there rather than
+  // refused, so every setting still designs a filter.
+  const double half_bw_max = 1.5533; // rad
+  const double bw_max = fs * half_bw_max / M_PI;
+  const bool low = bq->type == TAS57XX_BQ_LOWPASS;
+  micro_dsp_filter_settings s = {.ripple_db = 0.5};
+  micro_dsp_filter_type type;
   switch (bq->type) {
   case TAS57XX_BQ_PEAKING:
-    // Carried as RBJ's alpha so the clamp below and the branch further down
-    // stay shared; the peaking branch divides the A back out again.
-    alpha = A * peaking_beta(w, q, gain_db);
+    type = MICRO_DSP_FILTER_TYPE_EQUALIZER_BY_Q;
+    s.gain_db = gain_db;
+    s.q = fmin(fmax(q, f0 / bw_max), 100.0);
     break;
   case TAS57XX_BQ_PEAKING_BW:
-  case TAS57XX_BQ_PHASE_2:
-    // Here `q` is bandwidth in octaves, measured between the half-gain points.
-    // Unverified against the tuning tool, unlike the Q form above.
-    alpha = sw * sinh(M_LN2 / 2.0 * q * w / sw);
+    type = MICRO_DSP_FILTER_TYPE_EQUALIZER_BY_BANDWIDTH;
+    s.gain_db = gain_db;
+    s.bandwidth_hz = fmin(micro_dsp_bandwidth_hz_from_octaves(q, f0), bw_max);
     break;
-  default:
-    alpha = sw / (2.0 * q);
+  case TAS57XX_BQ_LOW_SHELF:
+  case TAS57XX_BQ_HIGH_SHELF:
+    type = bq->type == TAS57XX_BQ_LOW_SHELF ? MICRO_DSP_FILTER_TYPE_LOW_SHELF
+                                            : MICRO_DSP_FILTER_TYPE_HIGH_SHELF;
+    s.gain_db = gain_db;
+    s.q = fmin(q, TAS57XX_BQ_SHELF_Q_MAX);
     break;
-  }
-  // Beyond about Q=100 the pole pair stops being distinguishable from the unit
-  // circle once rounded to 1.23, so the section rings instead of resolving.
-  if (alpha < sw / 200.0) {
-    alpha = sw / 200.0;
-  }
-  double a0;
-
-  switch (bq->type) {
-  case TAS57XX_BQ_PEAKING:
-  case TAS57XX_BQ_PEAKING_BW:
-    a0 = 1.0 + alpha / A;
-    b[0] = (1.0 + alpha * A) / a0;
-    b[1] = -2.0 * cw / a0;
-    b[2] = (1.0 - alpha * A) / a0;
-    a[1] = -2.0 * cw / a0;
-    a[2] = (1.0 - alpha / A) / a0;
-    break;
-  case TAS57XX_BQ_LOW_SHELF: {
-    double s = 2.0 * sqrt(A) * alpha;
-    a0 = (A + 1.0) + (A - 1.0) * cw + s;
-    b[0] = A * ((A + 1.0) - (A - 1.0) * cw + s) / a0;
-    b[1] = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw) / a0;
-    b[2] = A * ((A + 1.0) - (A - 1.0) * cw - s) / a0;
-    a[1] = -2.0 * ((A - 1.0) + (A + 1.0) * cw) / a0;
-    a[2] = ((A + 1.0) + (A - 1.0) * cw - s) / a0;
-    break;
-  }
-  case TAS57XX_BQ_HIGH_SHELF: {
-    double s = 2.0 * sqrt(A) * alpha;
-    a0 = (A + 1.0) - (A - 1.0) * cw + s;
-    b[0] = A * ((A + 1.0) + (A - 1.0) * cw + s) / a0;
-    b[1] = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw) / a0;
-    b[2] = A * ((A + 1.0) + (A - 1.0) * cw - s) / a0;
-    a[1] = 2.0 * ((A - 1.0) - (A + 1.0) * cw) / a0;
-    a[2] = ((A + 1.0) - (A - 1.0) * cw - s) / a0;
-    break;
-  }
   case TAS57XX_BQ_LOWPASS:
-    a0 = 1.0 + alpha;
-    b[0] = (1.0 - cw) / 2.0 / a0;
-    b[1] = (1.0 - cw) / a0;
-    b[2] = b[0];
-    a[1] = -2.0 * cw / a0;
-    a[2] = (1.0 - alpha) / a0;
-    break;
   case TAS57XX_BQ_HIGHPASS:
-    a0 = 1.0 + alpha;
-    b[0] = (1.0 + cw) / 2.0 / a0;
-    b[1] = -(1.0 + cw) / a0;
-    b[2] = b[0];
-    a[1] = -2.0 * cw / a0;
-    a[2] = (1.0 - alpha) / a0;
+    switch (bq->subtype) {
+    case TAS57XX_BQ_SUB_BUTTERWORTH_1:
+      type = low ? MICRO_DSP_FILTER_TYPE_BUTTERWORTH_LOW_PASS_1
+                 : MICRO_DSP_FILTER_TYPE_BUTTERWORTH_HIGH_PASS_1;
+      break;
+    case TAS57XX_BQ_SUB_BUTTERWORTH_2:
+      type = low ? MICRO_DSP_FILTER_TYPE_BUTTERWORTH_LOW_PASS_2
+                 : MICRO_DSP_FILTER_TYPE_BUTTERWORTH_HIGH_PASS_2;
+      break;
+    case TAS57XX_BQ_SUB_BESSEL_2:
+      type = low ? MICRO_DSP_FILTER_TYPE_BESSEL_LOW_PASS_2
+                 : MICRO_DSP_FILTER_TYPE_BESSEL_HIGH_PASS_2;
+      break;
+    case TAS57XX_BQ_SUB_CHEBYSHEV_2:
+      // 0.5 dB ripple, the only one the driver offers.
+      type = low ? MICRO_DSP_FILTER_TYPE_CHEBYSHEV_LOW_PASS_2
+                 : MICRO_DSP_FILTER_TYPE_CHEBYSHEV_HIGH_PASS_2;
+      break;
+    case TAS57XX_BQ_SUB_LINKWITZ_RILEY_2:
+      type = low ? MICRO_DSP_FILTER_TYPE_LINKWITZ_RILEY_LOW_PASS_2
+                 : MICRO_DSP_FILTER_TYPE_LINKWITZ_RILEY_HIGH_PASS_2;
+      break;
+    default:
+      type = low ? MICRO_DSP_FILTER_TYPE_VARIABLE_Q_LOW_PASS_2
+                 : MICRO_DSP_FILTER_TYPE_VARIABLE_Q_HIGH_PASS_2;
+      s.q = fmin(q, 100.0);
+      break;
+    }
     break;
   case TAS57XX_BQ_BANDPASS:
-    a0 = 1.0 + alpha;
-    b[0] = alpha / a0;
-    b[1] = 0.0;
-    b[2] = -alpha / a0;
-    a[1] = -2.0 * cw / a0;
-    a[2] = (1.0 - alpha) / a0;
+    // The band is centred on f0, so both edges stay inside 1 Hz to 0.49 fs.
+    type = MICRO_DSP_FILTER_TYPE_BAND_PASS;
+    s.bandwidth_hz = fmin(f0 / fmin(q, 100.0), 2.0 * (f0 - 1.0));
+    s.bandwidth_hz = fmin(s.bandwidth_hz, 2.0 * (fs * 0.49 - f0));
+    s.bandwidth_hz = fmax(s.bandwidth_hz, 1.0);
     break;
   case TAS57XX_BQ_NOTCH:
-    a0 = 1.0 + alpha;
-    b[0] = 1.0 / a0;
-    b[1] = -2.0 * cw / a0;
-    b[2] = b[0];
-    a[1] = -2.0 * cw / a0;
-    a[2] = (1.0 - alpha) / a0;
+    // The notch is specified by its width in Hz.
+    type = MICRO_DSP_FILTER_TYPE_NOTCH;
+    s.bandwidth_hz = fmin(fmax(q, f0 / 100.0), bw_max);
+    break;
+  case TAS57XX_BQ_PHASE_1:
+    type = MICRO_DSP_FILTER_TYPE_ALL_PASS_1;
     break;
   case TAS57XX_BQ_PHASE_2:
-    a0 = 1.0 + alpha;
-    b[0] = (1.0 - alpha) / a0;
-    b[1] = -2.0 * cw / a0;
-    b[2] = 1.0;
-    a[1] = -2.0 * cw / a0;
-    a[2] = (1.0 - alpha) / a0;
+    type = MICRO_DSP_FILTER_TYPE_ALL_PASS_2;
+    s.bandwidth_hz = fmin(micro_dsp_bandwidth_hz_from_octaves(q, f0), bw_max);
     break;
   case TAS57XX_BQ_BYPASS:
   default:
-    break;
+    return unity;
   }
+
+  const micro_dsp_dac_profile *profile = micro_dsp_ti_tas57xx_profile;
+  micro_dsp_design_result r =
+      micro_dsp_design_biquad(fs, profile, type, f0, &s);
+  if (r.ok && bq->type == TAS57XX_BQ_PEAKING) {
+    // A peak narrower than an RBJ peak of Q 100 rings once rounded to 1.23
+    // (a gain just over 3 dB leaves little 3 dB back), so it becomes that peak.
+    const double a2 = r.biquad.a2;
+    const double alpha = pow(10.0, gain_db / 40.0) * (1.0 - a2) / (1.0 + a2);
+    if (alpha < sin(2.0 * M_PI * f0 / fs) / 200.0) {
+      s.q = 100.0;
+      r = micro_dsp_design_biquad(fs, micro_dsp_standard_profile,
+                                  MICRO_DSP_FILTER_TYPE_PEAKING_EQ, f0, &s);
+    }
+  }
+  return r.ok ? r.biquad : unity;
 }
 
 float tas57xx_bq_pack(const tas57xx_bq_t *bq, uint32_t sample_rate_hz,
@@ -380,40 +249,29 @@ float tas57xx_bq_pack(const tas57xx_bq_t *bq, uint32_t sample_rate_hz,
     return 0.0f;
   }
 
-  double b[3], a[3];
-  design(bq, (double)sample_rate_hz, b, a);
+  const micro_dsp_biquad c = design(bq, (double)sample_rate_hz);
 
-  // A boosting section always has b0 > 1, which 1.23 cannot hold. Scale the
-  // numerator down and report the shortfall so the caller can make it up in
-  // the digital volume. The denominator-first slots store the numerator
-  // halved, so they have a factor of two more headroom before that bites.
-  double limit = layout == TAS57XX_BQ_DEN_FIRST ? 2.0 : 1.0;
-  double peak = fabs(b[0]);
-  for (int i = 1; i < 3; i++) {
-    double mag = i == 1 ? fabs(b[i]) / 2.0 : fabs(b[i]);
-    if (mag > peak) {
-      peak = mag;
-    }
+  // A boosting section always has b0 > 1, which 1.23 cannot hold. micro-dsp
+  // scales the numerator down to fit, and the shortfall is returned so the
+  // caller can make it up in the digital volume. The denominator-first slots
+  // store the numerator halved, so they have twice the headroom.
+  uint8_t bytes[TAS57XX_BQ_WORDS * 4];
+  const micro_dsp_pack_result r = micro_dsp_pack_biquad(
+      layout == TAS57XX_BQ_DEN_FIRST ? micro_dsp_ti_tas57xx_bass_enhancer_format
+                                     : micro_dsp_ti_tas57xx_eq_format,
+      &c, MICRO_DSP_A_SIGN_STANDARD, bytes, sizeof(bytes));
+  if (!r.ok || r.bytes_written != sizeof(bytes)) {
+    // Not finite, a1 or a2 out of range, or unstable once rounded.
+    tas57xx_bq_unity(layout, out);
+    return 0.0f;
   }
-  double scale = peak > limit ? limit / peak : 1.0;
-
-  // The DSP doubles the two z^-1 taps internally, so they are stored halved.
-  // The feedback terms are stored pre-negated.
-  if (layout == TAS57XX_BQ_DEN_FIRST) {
-    out[0] = q23(-a[1] / 2.0);
-    out[1] = q23(-a[2]);
-    out[2] = q23(b[0] * scale / 2.0);
-    out[3] = q23(b[1] * scale / 4.0);
-    out[4] = q23(b[2] * scale / 2.0);
-  } else {
-    out[0] = q23(b[0] * scale);
-    out[1] = q23(b[1] * scale / 2.0);
-    out[2] = q23(b[2] * scale);
-    out[3] = q23(-a[1] / 2.0);
-    out[4] = q23(-a[2]);
+  // 1.23 sits in the top three bytes of each word.
+  for (int i = 0; i < TAS57XX_BQ_WORDS; i++) {
+    int32_t v = (int32_t)((uint32_t)bytes[4 * i] << 16 |
+                          (uint32_t)bytes[4 * i + 1] << 8 | bytes[4 * i + 2]);
+    out[i] = v & 0x800000 ? v - 0x1000000 : v;
   }
-
-  return (float)(20.0 * log10(scale));
+  return (float)(20.0 * log10(r.numerator_scale));
 }
 
 /**

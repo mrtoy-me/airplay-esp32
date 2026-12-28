@@ -599,7 +599,7 @@ alone until a release carries a build for it.
 pip install platformio
 
 # 2. Clone the project, including submodules
-git clone --recursive https://github.com/rbouteiller/airplay-esp32
+git clone --recursive -b micro-dsp https://github.com/mrtoy-me/airplay-esp32
 cd airplay-esp32
 
 # 3. Plug the board in over USB and flash the firmware
@@ -629,7 +629,7 @@ Replace `esp32s3` with whichever environment matches your hardware — see
 #    https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/
 
 # 2. Clone the project, including submodules
-git clone --recursive https://github.com/rbouteiller/airplay-esp32
+git clone --recursive -b micro-dsp https://github.com/mrtoy-me/airplay-esp32
 cd airplay-esp32
 
 # 3. Activate the ESP-IDF environment

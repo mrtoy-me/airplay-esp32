@@ -6,8 +6,8 @@
 /**
  * Biquad filter models for the TAS58xx on-chip DSP.
  *
- * The coefficient formulas are those used by TI PurePath Console 3, so a
- * filter dialled in here matches what PPC3 would have computed for the same
+ * The coefficients come from the micro-dsp library's TI TAS58xx profile, so
+ * a filter dialled in here matches what PPC3 would have computed for the same
  * settings. Designs are evaluated at runtime against the live I2S sample
  * rate rather than baked at one rate.
  */
@@ -104,7 +104,8 @@ void tas58xx_bq_design_chip(const tas58xx_bq_t *bq, double sample_rate_hz,
                             double out[5]);
 
 /**
- * Pack designed coefficients into the part's 5.27 big-endian layout.
+ * Pack designed coefficients into the part's 5.27 big-endian layout, with
+ * 1.0 = (2^31 - 1) / 16, the scaling of the manufacturer's tuning software.
  * Values outside the representable range are saturated.
  */
 void tas58xx_bq_pack(const double coeff[5],
@@ -128,11 +129,11 @@ void tas58xx_bq_design_packed(const tas58xx_bq_t *bq, double sample_rate_hz,
  * lower of 20 kHz and 0.45 of @p sample_rate_hz: how far the chain lifts a
  * full-scale tone above full scale. @p coeff holds @p count sections already
  * designed with tas58xx_bq_design() at that rate. @p at_hz, if given,
- * receives where the peak is. An empty chain is flat, 0 dB.
+ * receives where the peak is. An empty chain is flat, 0 dB; a chain with an
+ * unstable section has no steady response and gives -120 dB.
  *
- * Evaluated in single precision, which is cheap enough to run on every edit:
- * each section's terms are formed in double and only then rounded, so the
- * low corners that need double precision to design lose nothing here.
+ * Found by micro-dsp's peak search: a sweep at 24 steps an octave, each peak
+ * then refined in double precision.
  */
 float tas58xx_bq_chain_peak_db(const double (*coeff)[5], int count,
                                double sample_rate_hz, float *at_hz);

@@ -67,6 +67,15 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.targets.outputs.include) }}
     steps:
+      # The ESP-IDF image and an ESP32-S3 build fill the runner's disk; remove
+      # preinstalled SDKs this job does not use (.NET, Android, GHC, CodeQL).
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          df -h /
+
       - uses: actions/checkout@v6
         with:
           submodules: "recursive"

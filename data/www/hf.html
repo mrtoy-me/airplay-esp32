@@ -621,10 +621,10 @@ var SUBS=['Variable Q 2','Butterworth 1','Butterworth 2','Bessel 2','Chebyshev 2
 var T_BYPASS=0,T_PEAK=1,T_LOSHELF=3,T_HISHELF=4,T_LP=5,T_HP=6,T_NOTCH=8,
     T_CUSTOM=11;
 var GAIN_MIN=-15,GAIN_MAX=12,SHELF_Q_MAX=1;
-/* Fixed Q per alignment; null means the Q field is live. Mirrors subtype_q(). */
-var SUBQ=[null,null,0.707,0.58,0.8637210,0.5];
-/* Pole radius relative to the passband edge; only Chebyshev differs. */
-var SUBFS=[1,1,1,1,1.2313418,1];
+/* Fixed Q per alignment; null means the Q field is live (Chebyshev has its
+   own design). Mirrors micro-dsp's TI TAS57xx profile. */
+var SUBQ=[null,null,0.707,0.58,null,0.5];
+var S_CHEB=4;
 var HAS_SUB  =[0,0,0,0,0,1,1,0,0,0,0,0];
 var HAS_FREQ =[0,1,1,1,1,1,1,1,1,1,1,0];
 var HAS_Q    =[0,1,1,1,1,0,0,1,1,0,1,0];
@@ -655,7 +655,7 @@ function setDirty(d){
     (d?'Uncommitted changes':'In sync with SPIFFS');
 }
 /* True when the Q field is meaningful: pass filters defer to their alignment. */
-function usesQ(t,sub){return HAS_SUB[t]?(SUBQ[sub]===null&&sub!==1):!!HAS_Q[t];}
+function usesQ(t,sub){return HAS_SUB[t]?(SUBQ[sub]===null&&sub!==1&&sub!==S_CHEB):!!HAS_Q[t];}
 /* Range and default of the Q column, which changes unit with the type. */
 function qRange(t){
   if(QUNIT[t]==='Hz')return {lo:1,hi:5000,step:1,dflt:100,label:'Bandwidth in Hz'};
@@ -975,6 +975,20 @@ function peakC(gdb){
 function peakBeta(w,q,gdb){
   return peakC(gdb)*Math.tan(Math.min(w/(2*q),1.5533));
 }
+/* The designs below mirror design() in tas57xx_cram.c, which calls micro-dsp's
+   TI TAS57xx profile (docs/FILTERS.md in micro-dsp), whose biquads match the
+   manufacturer's tuning software. Octaves are converted to Hz, and bands too
+   wide for the formulas are held at the widest they take. */
+function octHz(n,f){return f*(Math.pow(2,n/2)-Math.pow(2,-n/2));}
+/* 2nd order Chebyshev, 0.5 dB ripple, the ripple peaks at 0 dB (Orfanidis). */
+function chebyBq(f0,fs,low){
+  var u=Math.pow(10,0.5/20),e=Math.sqrt(u*u-1),bb=u/(2*e),p=Math.sqrt(2*bb-1),
+      c=bb/u,T=Math.tan(Math.PI*f0/fs),D;
+  if(low){D=1+p*T+bb*T*T;var l=c*T*T/D;
+    return {b0:l,b1:2*l,b2:l,a1:(2*bb*T*T-2)/D,a2:(1-p*T+bb*T*T)/D};}
+  D=bb+p*T+T*T;var h=c/D;
+  return {b0:h,b1:-2*h,b2:h,a1:(2*T*T-2*bb)/D,a2:(bb-p*T+T*T)/D};
+}
 function designBq(b,fs){
   var o={b0:1,b1:0,b2:0,a1:0,a2:0};
   if(b.type===T_CUSTOM){
@@ -983,15 +997,8 @@ function designBq(b,fs){
   }
   if(b.type===T_BYPASS)return o;
   var isPass=(b.type===T_LP||b.type===T_HP),a0;
-  var fsc=(isPass&&SUBFS[b.sub])?SUBFS[b.sub]:1;
   var f0=Math.min(Math.max(b.freq,1),fs*0.49);
-  if(fsc!==1){
-    /* The ratio scales the analog prototype, so it lands on the prewarped
-       frequency rather than the entered one. */
-    var k=Math.tan(Math.PI*f0/fs);
-    k=(b.type===T_LP)?k*fsc:k/fsc;
-    f0=Math.min(Math.atan(k)*fs/Math.PI,fs*0.49);
-  }
+  var bwMax=fs*1.5533/Math.PI;
   var w=2*Math.PI*f0/fs,cw=Math.cos(w),sw=Math.sin(w);
   if(b.type===9||(isPass&&b.sub===1)){
     var t=Math.tan(Math.PI*f0/fs),p=(1-t)/(1+t);
@@ -1000,19 +1007,42 @@ function designBq(b,fs){
     else{o.b0=-p;o.b1=1;}
     o.a1=-p;return o;
   }
+  if(isPass&&b.sub===S_CHEB)return chebyBq(f0,fs,b.type===T_LP);
   var q=b.q>0.01?b.q:0.01;
-  if(isPass&&SUBQ[b.sub]!==null)q=SUBQ[b.sub];
-  else if(b.type===T_LOSHELF||b.type===T_HISHELF)q=Math.min(q,SHELF_Q_MAX);
-  else if(b.type===T_NOTCH)q=f0/q;
   var gdb=Math.max(GAIN_MIN,Math.min(GAIN_MAX,b.gain));
+  /* Mitra's band pass, notch and all pass, and Zolzer's EQ by bandwidth, from
+     the bandwidth in Hz. */
+  if(b.type===2||b.type===7||b.type===8||b.type===10){
+    var bw;
+    if(b.type===7)bw=Math.max(Math.min(f0/Math.min(q,100),
+                                       2*Math.min(f0-1,fs*0.49-f0)),1);
+    else if(b.type===8)bw=Math.min(Math.max(q,f0/100),bwMax);
+    else bw=Math.min(octHz(q,f0),bwMax);
+    var tb=Math.tan(Math.PI*bw/fs);
+    if(b.type===2){
+      var V0=Math.pow(10,gdb/20),d=-cw,
+          a=gdb>=0?(tb-1)/(tb+1):(tb-V0)/(tb+V0),hh=(V0-1)/2;
+      return {b0:1+hh*(1+a),b1:d*(1-a),b2:-a-hh*(1+a),a1:d*(1-a),a2:-a};
+    }
+    var k=(1-tb)/(1+tb);
+    if(b.type===7){var bc=cw/Math.cos(Math.PI*bw/fs);
+      return {b0:(1-k)/2,b1:0,b2:-(1-k)/2,a1:-bc*(1+k),a2:k};}
+    if(b.type===8)
+      return {b0:(1+k)/2,b1:-cw*(1+k),b2:(1+k)/2,a1:-cw*(1+k),a2:k};
+    return {b0:k,b1:-cw*(1+k),b2:1,a1:-cw*(1+k),a2:k};
+  }
+  if(isPass&&SUBQ[b.sub]!==null)q=SUBQ[b.sub];
+  else if(isPass)q=Math.min(q,100);
+  else if(b.type===T_LOSHELF||b.type===T_HISHELF)q=Math.min(q,SHELF_Q_MAX);
+  else if(b.type===T_PEAK)q=Math.min(Math.max(q,f0/bwMax),100);
   var A=Math.pow(10,gdb/40);
   var alpha;
   if(b.type===T_PEAK)alpha=A*peakBeta(w,q,gdb);
-  else if(QUNIT[b.type]==='oct')alpha=sw*Math.sinh(Math.LN2/2*q*w/sw);
   else alpha=sw/(2*q);
+  /* A peak narrower than an RBJ peak of Q 100 rings once rounded to 1.23. */
   alpha=Math.max(alpha,sw/200);
   switch(b.type){
-  case 1:case 2:
+  case 1:
     a0=1+alpha/A;
     o.b0=(1+alpha*A)/a0;o.b1=-2*cw/a0;o.b2=(1-alpha*A)/a0;
     o.a1=-2*cw/a0;o.a2=(1-alpha/A)/a0;break;
@@ -1031,15 +1061,6 @@ function designBq(b,fs){
     o.a1=-2*cw/a0;o.a2=(1-alpha)/a0;break;
   case 6:
     a0=1+alpha;o.b0=(1+cw)/2/a0;o.b1=-(1+cw)/a0;o.b2=o.b0;
-    o.a1=-2*cw/a0;o.a2=(1-alpha)/a0;break;
-  case 7:
-    a0=1+alpha;o.b0=alpha/a0;o.b1=0;o.b2=-alpha/a0;
-    o.a1=-2*cw/a0;o.a2=(1-alpha)/a0;break;
-  case 8:
-    a0=1+alpha;o.b0=1/a0;o.b1=-2*cw/a0;o.b2=o.b0;
-    o.a1=-2*cw/a0;o.a2=(1-alpha)/a0;break;
-  case 10:
-    a0=1+alpha;o.b0=(1-alpha)/a0;o.b1=-2*cw/a0;o.b2=1;
     o.a1=-2*cw/a0;o.a2=(1-alpha)/a0;break;
   }
   return o;
@@ -1416,7 +1437,8 @@ function senseSections(fs){
        stored, so the two fields move the curve together. */
     return [designBq({type:T_HP,sub:1,freq:(lo+hi)/2,q:0.707,gain:0,coeff:[]},fs),
             designBq({type:T_LP,sub:1,freq:200,q:0.707,gain:0,coeff:[]},fs)];
-  var f0=Math.sqrt(lo*hi);
+  /* The centre halfway between the edges, as tas57xx_hf1_set_sensing_band(). */
+  var f0=(lo+hi)/2;
   return [designBq({type:7,sub:0,freq:f0,q:f0/(hi-lo),gain:0,coeff:[]},fs)];
 }
 /* The corner marker has to land on the same log axis drawGraph lays out, so the

@@ -5,6 +5,8 @@
 
 #include "settings.h"
 
+#include "micro_dsp_c.h"
+
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
@@ -24,12 +26,6 @@
 #define CFG_MAGIC   0x51455753u /* "SWEQ" */
 #define CFG_VERSION 1u
 
-/* Log-spaced points at which each channel's response is evaluated to find
- * its peak, for the preamp that audio_eq_init_blank() asks for. A narrow peak
- * can fall between them, so each section's resonance is probed as well, and the
- * highest point found is then refined PEAK_REFINE steps to either side. */
-#define PEAK_GRID_POINTS 256
-#define PEAK_REFINE      8
 /* Floor for that preamp, reached only by custom coefficients whose response
  * runs off to infinity. */
 #define PREAMP_MIN_DB (-100.0f)
@@ -69,16 +65,6 @@ typedef struct {
   double b0, b1, b2, a1, a2;
 } biquad_t;
 
-/* |H|^2 of one section as polynomials in phi = sin^2(w/2):
- *   (n0 + n1 phi + n2 phi^2) / (d0 + d1 phi + d2 phi^2)
- * Unlike the cos/sin form this does not cancel near DC, so it holds up in
- * float, and costs one sin per frequency rather than four trig calls. */
-typedef struct {
-  float n0, n1, n2;
-  float d0, d1, d2;
-  float f_res; /* frequency of the pole pair, 0 for real poles */
-} mag_poly_t;
-
 /* One section as run on the audio path: a trapezoidal state-variable filter
  * (Simper, "SvfLinearTrapOptimised2"), converted from the designed biquad.
  * Same transfer function, but its state stays well scaled at low corner
@@ -114,7 +100,8 @@ typedef struct {
 typedef struct {
   tas58xx_bq_t chain[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
   eq_design_t cache[CACHED_RATES];
-  mag_poly_t mag[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS]; /* design() scratch */
+  /* design() scratch: each channel's sections, for the preamp's peak search */
+  micro_dsp_biquad peak_bq[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
   /* Hand-over to the writer. The designer fills tb[s_tb_back] and swaps it
    * into the middle (s_tb_mid); the writer swaps its own buffer back for
    * it. Neither side ever waits on the other or touches a buffer the other
@@ -206,75 +193,6 @@ static bool biquad_to_svf(const biquad_t *b, svf_t *out) {
   return true;
 }
 
-/* The combinations are formed in double, where they cancel harmlessly. */
-static mag_poly_t biquad_mag_poly(const biquad_t *b, double fs) {
-  const double a0 = 1.0;
-  double ns = b->b0 + b->b1 + b->b2;
-  double ds = a0 + b->a1 + b->a2;
-  mag_poly_t m = {
-      (float)(ns * ns),
-      (float)(-4.0 * (b->b0 * b->b1 + 4.0 * b->b0 * b->b2 + b->b1 * b->b2)),
-      (float)(16.0 * b->b0 * b->b2),
-      (float)(ds * ds),
-      (float)(-4.0 * (a0 * b->a1 + 4.0 * a0 * b->a2 + b->a1 * b->a2)),
-      (float)(16.0 * a0 * b->a2),
-      0.0f,
-  };
-  /* Poles at r e^(+-j theta): a1 = -2 r cos(theta), a2 = r^2. */
-  if (b->a2 > 0.0 && b->a1 * b->a1 < 4.0 * b->a2) {
-    double c = -b->a1 / (2.0 * sqrt(b->a2));
-    m.f_res = (float)(acos(c) * fs / (2.0 * M_PI));
-  }
-  return m;
-}
-
-/* |H|^2 of a whole chain at frequency f. */
-static float chain_mag2(const mag_poly_t *mag, int stages, float f, float fs) {
-  float s = sinf((float)M_PI * f / fs);
-  float phi = s * s;
-  float mag2 = 1.0f;
-  for (int n = 0; n < stages; n++) {
-    mag2 *= (mag[n].n0 + phi * (mag[n].n1 + phi * mag[n].n2)) /
-            (mag[n].d0 + phi * (mag[n].d1 + phi * mag[n].d2));
-  }
-  return mag2;
-}
-
-/* Highest |H|^2 of a chain between 20 Hz and f_hi. */
-static float chain_peak(const mag_poly_t *mag, int stages, float fs,
-                        float f_hi) {
-  const float step = powf(f_hi / 20.0f, 1.0f / (PEAK_GRID_POINTS - 1));
-  float peak = 0.0f;
-  float peak_f = 20.0f;
-  float f = 20.0f;
-  for (int p = 0; p < PEAK_GRID_POINTS + stages; p++) {
-    if (p >= PEAK_GRID_POINTS) {
-      f = mag[p - PEAK_GRID_POINTS].f_res;
-      if (!(f >= 20.0f && f <= f_hi)) {
-        continue;
-      }
-    }
-    float mag2 = chain_mag2(mag, stages, f, fs);
-    if (mag2 > peak) {
-      peak = mag2;
-      peak_f = f;
-    }
-    f *= step;
-  }
-  const float fine = powf(step, 1.0f / PEAK_REFINE);
-  for (int dir = -1; dir <= 1; dir += 2) {
-    f = peak_f;
-    for (int k = 1; k < PEAK_REFINE; k++) {
-      f = dir > 0 ? f * fine : f / fine;
-      float mag2 = chain_mag2(mag, stages, fminf(fmaxf(f, 20.0f), f_hi), fs);
-      if (mag2 > peak) {
-        peak = mag2;
-      }
-    }
-  }
-  return peak;
-}
-
 /* Overlapping boosts add up, so a channel's peak can exceed any single
  * section's gain. Find the louder channel's peak, trim included, and return
  * the attenuation (dB, <= 0) that pulls it down to 0 dBFS. Pulling both
@@ -292,10 +210,14 @@ static float preamp_for(const eq_config_t *cfg, uint32_t rate) {
     if (s_mute[ch]) {
       continue;
     }
-    float peak = cfg->stages[ch] > 0
-                     ? chain_peak(s_model->mag[ch], cfg->stages[ch], fs, f_hi)
-                     : 1.0f;
-    float db = 10.0f * log10f(peak) + s_trim_db[ch];
+    float db = s_trim_db[ch];
+    if (cfg->stages[ch] > 0) {
+      /* micro-dsp's search from 20 Hz. Not ok only for a section that is not
+       * stable, which biquad_to_svf() has already turned away. */
+      const micro_dsp_peak_result r = micro_dsp_search_peak_gain_db(
+          fs, s_model->peak_bq[ch], cfg->stages[ch], 20.0, f_hi, false);
+      db += r.ok ? (float)r.gain_db : -PREAMP_MIN_DB;
+    }
     if (db > peak_db) {
       peak_db = db;
     }
@@ -334,7 +256,8 @@ static float design(uint32_t rate, eq_config_t *cfg) {
         continue;
       }
       cfg->slot[ch][n] = (uint8_t)i;
-      s_model->mag[ch][n] = biquad_mag_poly(&b, fs);
+      s_model->peak_bq[ch][n] =
+          (micro_dsp_biquad){b.b0, b.b1, b.b2, b.a1, b.a2};
       cfg->stages[ch] = (uint8_t)(n + 1);
       any_filter = true;
     }

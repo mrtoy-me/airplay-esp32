@@ -9,11 +9,14 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent / "micro_dsp"))
+import micro_dsp_lib  # noqa: E402
 
 with tempfile.TemporaryDirectory(prefix="tas5805m-rate-tests-") as temporary:
     build = Path(temporary)
@@ -31,13 +34,14 @@ with tempfile.TemporaryDirectory(prefix="tas5805m-rate-tests-") as temporary:
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
         "-I", str(build), "-I", str(HERE),
         "-I", str(ROOT / "components/dac_tas58xx"),
+        "-I", str(micro_dsp_lib.INCLUDE),
         "-I", str(ROOT / "components/dac/include"),
     ]
     design = str(ROOT / "components/dac_tas58xx/tas58xx_biquad.c")
     command = common + [
         str(HERE / "test.c"),
         design,
-        "-lm", "-o", str(build / "test"),
+        *micro_dsp_lib.objects(build), "-lm", "-o", str(build / "test"),
     ]
     print("TAS5805M filter rate host tests", flush=True)
     subprocess.run(command, check=True)
@@ -46,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="tas5805m-rate-tests-") as temporary:
     driver = str(build / "driver-test")
     subprocess.run(common + [
         "-Wno-sign-compare", str(HERE / "driver_test.c"), design,
-        "-lm", "-o", driver,
+        *micro_dsp_lib.objects(build), "-lm", "-o", driver,
     ], check=True)
     subprocess.run([driver], check=True)
 
